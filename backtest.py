@@ -26,7 +26,7 @@ HIST = Path("data/historico_ministerio.csv")
 INFORME = Path("data/backtest.md")
 DIAS = int(os.environ.get("DIAS", "365"))
 VENTANA = 7                      # días que el conductor puede esperar como máximo
-URL = ("https://sedeaplicaciones.minetur.gob.es/ServiciosRESTCarburantes/PreciosCarburantes/"
+URL = ("https://energia.serviciosmin.gob.es/ServiciosRestCarburantes/PreciosCarburantes/"
        "EstacionesTerrestresHist/FiltroProvincia/{fecha}/{prov}")
 FORMATOS = ["%d-%m-%Y", "%Y-%m-%d"]   # el Ministerio no documenta el formato: probamos ambos
 COLS = ["fecha", "media", "mediana", "minimo", "n", "media_d", "mediana_d", "minimo_d", "n_d"]  # _d = diésel

@@ -23,10 +23,13 @@ import requests
 
 # ---------- Ajustes ----------
 PROVINCIA = "03"  # Alicante
-URL_MINETUR = (
-    "https://sedeaplicaciones.minetur.gob.es/ServiciosRESTCarburantes/"
-    f"PreciosCarburantes/EstacionesTerrestres/FiltroProvincia/{PROVINCIA}"
-)
+# El Ministerio trasladó el servicio a energia.serviciosmin.gob.es (mismas rutas y mismo JSON).
+# El dominio antiguo da 503 desde el 2 de diciembre de 2026: se deja solo como respaldo.
+RUTA_MINETUR = f"PreciosCarburantes/EstacionesTerrestres/FiltroProvincia/{PROVINCIA}"
+URLS_MINETUR = [
+    f"https://energia.serviciosmin.gob.es/ServiciosRestCarburantes/{RUTA_MINETUR}",
+    f"https://sedeaplicaciones.minetur.gob.es/ServiciosRESTCarburantes/{RUTA_MINETUR}",
+]
 CSV = Path("data/precios_alicante.csv")
 HIST_MIN = Path("data/historico_ministerio.csv")   # lo crea backtest.py
 WEB = Path("docs/datos.json")                       # lo lee docs/index.html
@@ -120,8 +123,7 @@ def _num(v):
 
 def precios_provincia(estaciones=None):
     if estaciones is None:
-        r = descargar(URL_MINETUR)
-        estaciones = json.loads(r.content.decode("utf-8-sig"))["ListaEESSPrecio"]
+        estaciones = descargar_estaciones()
     out = {}
     for clave, v in valores_estaciones(estaciones).items():
         if v:
@@ -134,13 +136,27 @@ def precios_provincia(estaciones=None):
     return out
 
 
-def mercado(periodo="1y"):
+def mercado(periodo="1y", intentos=3):
+    """Yahoo Finance a veces falla con 'database is locked' (su caché local): se reintenta."""
     import yfinance as yf
 
+    for i in range(intentos):
+        try:
+            return _mercado(yf, periodo)
+        except Exception as e:
+            print(f"Mercado: intento {i + 1}/{intentos} fallido: {e!r}")
+            if i == intentos - 1:
+                raise
+            time.sleep(10 * (i + 1))
+
+
+def _mercado(yf, periodo):
     raw = yf.download(["RB=F", "BZ=F", "HO=F", "EURUSD=X"], period=periodo, interval="1d",
                       auto_adjust=True, progress=False)["Close"]
     d = raw[["RB=F", "BZ=F", "EURUSD=X"]].dropna()
     d["rbob_eur_l"] = d["RB=F"] / 3.78541 / d["EURUSD=X"]   # USD/galón -> EUR/litro
+    if len(d) < 40:
+        raise RuntimeError("Pocos datos de mercado")
     d["brent_eur"] = d["BZ=F"] / d["EURUSD=X"]
     if "HO=F" in raw:                                      # gasóleo de Nueva York: referencia del diésel
         d["gasoil_eur_l"] = raw["HO=F"].reindex(d.index).ffill() / 3.78541 / d["EURUSD=X"]
@@ -398,8 +414,16 @@ def publicar_gasolineras(estaciones):
 
 
 def descargar_estaciones():
-    r = descargar(URL_MINETUR)
-    return json.loads(r.content.decode("utf-8-sig"))["ListaEESSPrecio"]
+    """Prueba el dominio nuevo y, si falla, el antiguo. Es una sola consulta útil al día."""
+    error = None
+    for url in URLS_MINETUR:
+        try:
+            r = descargar(url, intentos=3)
+            return json.loads(r.content.decode("utf-8-sig"))["ListaEESSPrecio"]
+        except Exception as e:
+            print(f"{url.split('/')[2]} no responde: {e}")
+            error = e
+    raise error
 
 
 def enviar(texto):
@@ -475,6 +499,8 @@ def main():
                 print("No se pudo actualizar la web:", repr(e))
         ok, tot = acierto(df) if len(df) else (0, 0)
         enviar(mensaje(p, dec, ok, tot, tendencia, aviso, manana))
+        if aviso:  # sin precios del Ministerio la web no se actualiza: que GitHub lo marque en rojo
+            raise RuntimeError(f"Sin datos del Ministerio, la web no se ha actualizado ({aviso})")
     except Exception as e:
         if not ultimo:
             print(f"Error: {e}. Se reintentará en la próxima ejecución del día.")
