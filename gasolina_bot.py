@@ -23,10 +23,13 @@ import requests
 
 # ---------- Ajustes ----------
 PROVINCIA = "03"  # Alicante
-URL_MINETUR = (
-    "https://sedeaplicaciones.minetur.gob.es/ServiciosRESTCarburantes/"
-    f"PreciosCarburantes/EstacionesTerrestres/FiltroProvincia/{PROVINCIA}"
-)
+# El Ministerio trasladó el servicio a energia.serviciosmin.gob.es (mismas rutas y mismo JSON).
+# El dominio antiguo da 503 desde el 2 de diciembre de 2026. Ambos son respaldo del Geoportal.
+RUTA_MINETUR = f"PreciosCarburantes/EstacionesTerrestres/FiltroProvincia/{PROVINCIA}"
+URLS_MINETUR = [
+    f"https://energia.serviciosmin.gob.es/ServiciosRestCarburantes/{RUTA_MINETUR}",
+    f"https://sedeaplicaciones.minetur.gob.es/ServiciosRESTCarburantes/{RUTA_MINETUR}",
+]
 CSV = Path("data/precios_alicante.csv")
 HIST_MIN = Path("data/historico_ministerio.csv")   # lo crea backtest.py
 WEB = Path("docs/datos.json")                       # lo lee docs/index.html
@@ -120,8 +123,7 @@ def _num(v):
 
 def precios_provincia(estaciones=None):
     if estaciones is None:
-        r = descargar(URL_MINETUR)
-        estaciones = json.loads(r.content.decode("utf-8-sig"))["ListaEESSPrecio"]
+        estaciones = descargar_estaciones()
     out = {}
     for clave, v in valores_estaciones(estaciones).items():
         if v:
@@ -134,13 +136,27 @@ def precios_provincia(estaciones=None):
     return out
 
 
-def mercado(periodo="1y"):
+def mercado(periodo="1y", intentos=3):
+    """Yahoo Finance a veces falla con 'database is locked' (su caché local): se reintenta."""
     import yfinance as yf
 
+    for i in range(intentos):
+        try:
+            return _mercado(yf, periodo)
+        except Exception as e:
+            print(f"Mercado: intento {i + 1}/{intentos} fallido: {e!r}")
+            if i == intentos - 1:
+                raise
+            time.sleep(10 * (i + 1))
+
+
+def _mercado(yf, periodo):
     raw = yf.download(["RB=F", "BZ=F", "HO=F", "EURUSD=X"], period=periodo, interval="1d",
                       auto_adjust=True, progress=False)["Close"]
     d = raw[["RB=F", "BZ=F", "EURUSD=X"]].dropna()
     d["rbob_eur_l"] = d["RB=F"] / 3.78541 / d["EURUSD=X"]   # USD/galón -> EUR/litro
+    if len(d) < 40:
+        raise RuntimeError("Pocos datos de mercado")
     d["brent_eur"] = d["BZ=F"] / d["EURUSD=X"]
     if "HO=F" in raw:                                      # gasóleo de Nueva York: referencia del diésel
         d["gasoil_eur_l"] = raw["HO=F"].reindex(d.index).ffill() / 3.78541 / d["EURUSD=X"]
@@ -397,9 +413,71 @@ def publicar_gasolineras(estaciones):
     WEB_EESS.write_text(json.dumps(datos, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
 
 
+GEOPORTAL = "https://geoportalgasolineras.es/geoportal/rest/busquedaEstaciones"
+PRODUCTOS_GEOPORTAL = {"Precio Gasolina 95 E5": 1, "Precio Gasoleo A": 4}   # ids de rest/productosTerrestres
+
+
+def _coma(v):
+    return "" if v is None else f"{v}".replace(".", ",")
+
+
+def estaciones_geoportal():
+    """Precios del Geoportal de Gasolineras (la web oficial del Ministerio), con el mismo formato
+    que la API REST. Desde diciembre de 2026 la API REST no responde a GitHub y el Geoportal sí.
+    Son dos consultas: gasolina 95 y gasóleo A."""
+    porid = {}
+    for campo, producto in PRODUCTOS_GEOPORTAL.items():
+        filtro = {"tipoEstacion": "EESS", "idProvincia": PROVINCIA, "idMunicipio": None,
+                  "idProducto": producto, "rotulo": "", "eessEconomicas": False,
+                  "conPlanesDescuento": False, "horarioInicial": None, "horarioFinal": None,
+                  "calle": "", "numero": "", "codPostal": "", "tipoVenta": None, "tipoServicio": None,
+                  "idOperador": None, "nombrePlan": "", "idTipoDestinatario": None}
+        error = None
+        for i in range(3):
+            try:
+                r = requests.post(GEOPORTAL, json=filtro, timeout=90,
+                                  headers={**CABECERAS, "Accept": "application/json"})
+                r.raise_for_status()
+                lista = r.json()["estaciones"]
+                break
+            except Exception as e:
+                error = e
+                print(f"Geoportal intento {i + 1}/3 fallido: {e}")
+                time.sleep(5 * (i + 1))
+        else:
+            raise error
+        for x in lista:
+            e = x.get("estacion") or {}
+            if e.get("id") is None:
+                continue
+            fila = porid.setdefault(e["id"], {
+                "IDEESS": str(e["id"]), "Rótulo": e.get("rotulo") or "",
+                "Dirección": e.get("direccion") or "", "Localidad": (e.get("localidad") or "").strip(),
+                "C.P.": e.get("codPostal") or "", "Horario": e.get("horario") or "",
+                "Latitud": _coma(e.get("coordenadaY_dec")), "Longitud (WGS84)": _coma(e.get("coordenadaX_dec")),
+                "Tipo Venta": e.get("tipoVenta") or "P",
+            })
+            fila[campo] = _coma(x.get("precio"))
+    if len(porid) < 50:
+        raise RuntimeError(f"el Geoportal solo devolvió {len(porid)} gasolineras")
+    return list(porid.values())
+
+
 def descargar_estaciones():
-    r = descargar(URL_MINETUR)
-    return json.loads(r.content.decode("utf-8-sig"))["ListaEESSPrecio"]
+    """Primero el Geoportal; si falla, la API REST (dominio nuevo y el antiguo)."""
+    try:
+        return estaciones_geoportal()
+    except Exception as e:
+        print(f"Geoportal no responde: {e}")
+        error = e
+    for url in URLS_MINETUR:
+        try:
+            r = descargar(url, intentos=2)
+            return json.loads(r.content.decode("utf-8-sig"))["ListaEESSPrecio"]
+        except Exception as e:
+            print(f"{url.split('/')[2]} no responde: {e}")
+            error = e
+    raise error
 
 
 def enviar(texto):
@@ -475,6 +553,8 @@ def main():
                 print("No se pudo actualizar la web:", repr(e))
         ok, tot = acierto(df) if len(df) else (0, 0)
         enviar(mensaje(p, dec, ok, tot, tendencia, aviso, manana))
+        if aviso:  # sin precios del Ministerio la web no se actualiza: que GitHub lo marque en rojo
+            raise RuntimeError(f"Sin datos del Ministerio, la web no se ha actualizado ({aviso})")
     except Exception as e:
         if not ultimo:
             print(f"Error: {e}. Se reintentará en la próxima ejecución del día.")
