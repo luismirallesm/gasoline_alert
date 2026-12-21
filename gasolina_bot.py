@@ -24,7 +24,7 @@ import requests
 # ---------- Ajustes ----------
 PROVINCIA = "03"  # Alicante
 # El Ministerio trasladó el servicio a energia.serviciosmin.gob.es (mismas rutas y mismo JSON).
-# El dominio antiguo da 503 desde el 2 de diciembre de 2026: se deja solo como respaldo.
+# El dominio antiguo da 503 desde el 2 de diciembre de 2026. Ambos son respaldo del Geoportal.
 RUTA_MINETUR = f"PreciosCarburantes/EstacionesTerrestres/FiltroProvincia/{PROVINCIA}"
 URLS_MINETUR = [
     f"https://energia.serviciosmin.gob.es/ServiciosRestCarburantes/{RUTA_MINETUR}",
@@ -413,12 +413,66 @@ def publicar_gasolineras(estaciones):
     WEB_EESS.write_text(json.dumps(datos, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
 
 
+GEOPORTAL = "https://geoportalgasolineras.es/geoportal/rest/busquedaEstaciones"
+PRODUCTOS_GEOPORTAL = {"Precio Gasolina 95 E5": 1, "Precio Gasoleo A": 4}   # ids de rest/productosTerrestres
+
+
+def _coma(v):
+    return "" if v is None else f"{v}".replace(".", ",")
+
+
+def estaciones_geoportal():
+    """Precios del Geoportal de Gasolineras (la web oficial del Ministerio), con el mismo formato
+    que la API REST. Desde diciembre de 2026 la API REST no responde a GitHub y el Geoportal sí.
+    Son dos consultas: gasolina 95 y gasóleo A."""
+    porid = {}
+    for campo, producto in PRODUCTOS_GEOPORTAL.items():
+        filtro = {"tipoEstacion": "EESS", "idProvincia": PROVINCIA, "idMunicipio": None,
+                  "idProducto": producto, "rotulo": "", "eessEconomicas": False,
+                  "conPlanesDescuento": False, "horarioInicial": None, "horarioFinal": None,
+                  "calle": "", "numero": "", "codPostal": "", "tipoVenta": None, "tipoServicio": None,
+                  "idOperador": None, "nombrePlan": "", "idTipoDestinatario": None}
+        error = None
+        for i in range(3):
+            try:
+                r = requests.post(GEOPORTAL, json=filtro, timeout=90,
+                                  headers={**CABECERAS, "Accept": "application/json"})
+                r.raise_for_status()
+                lista = r.json()["estaciones"]
+                break
+            except Exception as e:
+                error = e
+                print(f"Geoportal intento {i + 1}/3 fallido: {e}")
+                time.sleep(5 * (i + 1))
+        else:
+            raise error
+        for x in lista:
+            e = x.get("estacion") or {}
+            if e.get("id") is None:
+                continue
+            fila = porid.setdefault(e["id"], {
+                "IDEESS": str(e["id"]), "Rótulo": e.get("rotulo") or "",
+                "Dirección": e.get("direccion") or "", "Localidad": (e.get("localidad") or "").strip(),
+                "C.P.": e.get("codPostal") or "", "Horario": e.get("horario") or "",
+                "Latitud": _coma(e.get("coordenadaY_dec")), "Longitud (WGS84)": _coma(e.get("coordenadaX_dec")),
+                "Tipo Venta": e.get("tipoVenta") or "P",
+            })
+            fila[campo] = _coma(x.get("precio"))
+    if len(porid) < 50:
+        raise RuntimeError(f"el Geoportal solo devolvió {len(porid)} gasolineras")
+    return list(porid.values())
+
+
 def descargar_estaciones():
-    """Prueba el dominio nuevo y, si falla, el antiguo. Es una sola consulta útil al día."""
-    error = None
+    """Primero el Geoportal; si falla, la API REST (dominio nuevo y el antiguo)."""
+    try:
+        return estaciones_geoportal()
+    except Exception as e:
+        print(f"Geoportal no responde: {e}")
+        error = e
     for url in URLS_MINETUR:
         try:
-            r = descargar(url, intentos=3)
+            r = descargar(url, intentos=2)
             return json.loads(r.content.decode("utf-8-sig"))["ListaEESSPrecio"]
         except Exception as e:
             print(f"{url.split('/')[2]} no responde: {e}")
